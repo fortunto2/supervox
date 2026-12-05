@@ -26,6 +26,16 @@ pub const SESSION_STREAM: &str = "stream.jsonl";
 /// Every version of the summary, `<HHMMSS>.md`, inside a session folder.
 pub const SUMMARIES_DIR: &str = "summaries";
 pub const RECORDING: &str = "recording.wav";
+/// The same link for a compressed recording.
+pub const RECORDING_OPUS: &str = "recording.opus";
+
+/// Name of the link to a call's audio inside its session folder: `recording.<ext>`.
+pub fn recording_link_name(audio: &Path) -> &'static str {
+    match audio.extension().and_then(|e| e.to_str()) {
+        Some("opus") => RECORDING_OPUS,
+        _ => RECORDING,
+    }
+}
 /// Where supervox before the folder layout staged summary versions; read by the legacy archive only.
 pub const HISTORY_DIR: &str = "summary-history";
 const EMPTY: &str = "-empty";
@@ -130,6 +140,15 @@ impl LiveLog {
         }));
     }
 
+    /// A `warning` line: a limit is near or was hit. An agent following the stream can say so.
+    pub fn warning(&mut self, text: &str) {
+        self.write(serde_json::json!({
+            "type": "warning",
+            "ts": chrono::Local::now().to_rfc3339(),
+            "text": text,
+        }));
+    }
+
     /// Write a `heartbeat` line if the stream is open and the last one is older than
     /// [`HEARTBEAT_SECS`]. Cheap to call on every UI tick.
     pub fn heartbeat_if_due(&mut self) {
@@ -148,7 +167,7 @@ impl LiveLog {
         }
     }
 
-    /// Close the stream. `wav` is the saved call's recording, linked into the session folder.
+    /// Close the stream. `wav` is the saved call's recording (Opus or WAV), linked into the session folder.
     /// A session without speech is removed, or renamed `-empty` if an agent left files in it.
     pub fn stop(&mut self, call_id: Option<&str>, wav: Option<&str>) {
         self.write(serde_json::json!({
@@ -162,7 +181,7 @@ impl LiveLog {
             return;
         };
         if let Some(wav) = wav.map(Path::new).filter(|w| w.exists()) {
-            let _ = symlink(wav, &session.join(RECORDING));
+            let _ = symlink(wav, &session.join(recording_link_name(wav)));
         }
         if session.join(crate::voices::EMBEDDINGS_FILE).exists() {
             crate::voices::sync_session(&session, &self.live, &crate::voices::dataset_dir());
@@ -536,7 +555,7 @@ pub fn archive_session(dir: &Path) -> Option<PathBuf> {
     }
     move_all(&dir.join(HISTORY_DIR), &out.join(SUMMARIES_DIR));
     if let Some(wav) = facts.wav.as_deref().map(Path::new).filter(|w| w.exists()) {
-        let _ = symlink(wav, &out.join(RECORDING));
+        let _ = symlink(wav, &out.join(recording_link_name(wav)));
     }
     Some(out)
 }
@@ -851,6 +870,31 @@ mod tests {
         );
         // and a second look does not rename it again
         assert_eq!(finish_session(live.path(), &kept), Some(kept.clone()));
+    }
+
+    #[test]
+    fn stop_links_an_opus_recording_as_recording_opus() {
+        let live = tempfile::tempdir().unwrap();
+        let opus = live.path().join("20261025-abc.opus");
+        fs::write(&opus, b"OggS").unwrap();
+        let mut log = started(live.path(), minutes_ago(1));
+        log.transcript(1, "You", "hello");
+        log.stop(Some("abc"), opus.to_str());
+        let session = log.session().unwrap().to_path_buf();
+        assert!(is_link(&session.join(RECORDING_OPUS)));
+        assert!(!session.join(RECORDING).exists());
+        assert_eq!(fs::read(session.join(RECORDING_OPUS)).unwrap(), b"OggS");
+    }
+
+    #[test]
+    fn a_warning_is_a_stream_line_of_its_own_type() {
+        let live = tempfile::tempdir().unwrap();
+        let mut log = started(live.path(), minutes_ago(1));
+        log.warning("recording stops in 10 min (limit 3 h)");
+        let text = fs::read_to_string(log.path()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(line["type"], "warning");
+        assert!(line["text"].as_str().unwrap().contains("10 min"));
     }
 
     #[test]

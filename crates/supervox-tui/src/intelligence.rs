@@ -213,6 +213,8 @@ mod tests {
             summary: supervox_agent::types::SummaryMode::Internal,
             mic_device: None,
             auto_record: false,
+            max_hours: 3.0,
+            idle_stop_minutes: 30,
         }
     }
 

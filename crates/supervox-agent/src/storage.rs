@@ -211,14 +211,21 @@ pub fn export_call_markdown(call: &Call, analysis: Option<&CallAnalysis>) -> Str
     md
 }
 
-/// Return the expected WAV path for a call: `{date}-{id}.wav` inside calls_dir.
+/// Audio extensions a call's recording may have, newest format first.
+pub const AUDIO_EXTS: [&str; 2] = ["opus", "wav"];
+
+/// The audio file of a call inside calls_dir: `{date}-{id}.opus` (new recordings) or
+/// `.wav` (older ones), whichever exists; `.wav` when neither does.
 pub fn audio_path_for_call(calls_dir: &Path, call: &Call) -> PathBuf {
     let date = call.created_at.format("%Y%m%d");
-    let filename = format!("{}-{}.wav", date, call.id);
-    calls_dir.join(filename)
+    AUDIO_EXTS
+        .iter()
+        .map(|ext| calls_dir.join(format!("{}-{}.{ext}", date, call.id)))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| calls_dir.join(format!("{}-{}.wav", date, call.id)))
 }
 
-/// Check if a WAV audio file exists for the given call.
+/// Check if an audio file (Opus or WAV) exists for the given call.
 pub fn has_audio(calls_dir: &Path, call: &Call) -> bool {
     audio_path_for_call(calls_dir, call).exists()
 }
@@ -300,9 +307,11 @@ pub fn delete_call(calls_dir: &Path, call_id: &str) -> Result<(), Box<dyn std::e
                 // Remove the call JSON
                 std::fs::remove_file(&path)?;
                 // Remove associated WAV if it exists
-                let wav_path = path.with_extension("wav");
-                if wav_path.exists() {
-                    std::fs::remove_file(&wav_path)?;
+                for ext in AUDIO_EXTS {
+                    let audio = path.with_extension(ext);
+                    if audio.exists() {
+                        std::fs::remove_file(&audio)?;
+                    }
                 }
                 // Remove associated analysis JSON if it exists
                 let analysis_path = calls_dir.join(format!("{name}.analysis.json"));
@@ -624,11 +633,14 @@ mod tests {
             summary: crate::types::SummaryMode::External,
             mic_device: Some("MacBook Pro Microphone".into()),
             auto_record: false,
+            max_hours: 3.0,
+            idle_stop_minutes: 30,
         };
         save_default_config(&path, &cfg).unwrap();
 
         let loaded = load_config(&path).unwrap();
         assert_eq!(loaded.my_language, "en");
+        assert_eq!((loaded.max_hours, loaded.idle_stop_minutes), (3.0, 30));
         assert_eq!(loaded.stt_backend, SttBackend::Realtime);
         assert_eq!(loaded.llm_model, "gpt-4o");
         assert_eq!(loaded.vad_pause_ms, 900);
@@ -716,6 +728,32 @@ mod tests {
             load_analysis(&dir, "delaudio").unwrap().is_none(),
             "Analysis should be deleted"
         );
+    }
+
+    #[test]
+    fn an_old_config_gets_the_three_hour_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "my_language = \"ru\"\n").unwrap();
+        let c = load_config(&path).unwrap();
+        assert_eq!((c.max_hours, c.idle_stop_minutes), (3.0, 30));
+        std::fs::write(&path, "max_hours = 0\nidle_stop_minutes = 0\n").unwrap();
+        let c = load_config(&path).unwrap();
+        assert_eq!((c.max_hours, c.idle_stop_minutes), (0.0, 0));
+    }
+
+    #[test]
+    fn opus_recording_is_found_and_deleted_with_its_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let call = make_call("opusrec", "compressed audio");
+        save_call(&dir, &call).unwrap();
+        let opus = dir.join(format!("{}-opusrec.opus", call.created_at.format("%Y%m%d")));
+        std::fs::write(&opus, b"OggS").unwrap();
+        assert_eq!(audio_path_for_call(&dir, &call), opus);
+        assert!(has_audio(&dir, &call));
+        delete_call(&dir, "opusrec").unwrap();
+        assert!(!opus.exists());
     }
 
     #[test]

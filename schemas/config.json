@@ -55,6 +55,18 @@
       "maximum": 1.0,
       "default": 0.05,
       "description": "System audio level above which mic STT is suppressed (0.0-1.0)"
+    },
+    "max_hours": {
+      "type": "number",
+      "minimum": 0,
+      "default": 3,
+      "description": "A live recording stops itself after this many hours; 0 = unlimited (explicit only)"
+    },
+    "idle_stop_minutes": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 30,
+      "description": "Stop after this many minutes without a transcript segment; 0 = never"
     }
   }
 }

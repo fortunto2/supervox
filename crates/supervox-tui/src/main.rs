@@ -6,6 +6,7 @@ mod analysis_pipeline;
 mod app;
 mod audio;
 mod clipboard;
+mod guard;
 mod help;
 mod intelligence;
 mod live_log;
@@ -77,6 +78,13 @@ enum Commands {
         /// stream `rtmp://127.0.0.1:1935/live/glasses` (pulled with ffmpeg, reattaches on drop)
         #[arg(long, value_name = "URL")]
         input: Option<String>,
+        /// Stop the recording after N hours (default 3, or `max_hours` in config.toml).
+        /// `0` = no limit: say it explicitly, before the call.
+        #[arg(long, value_name = "HOURS")]
+        max_hours: Option<f32>,
+        /// Stop after N minutes without any speech (default 30, `0` = never).
+        #[arg(long, value_name = "MINUTES")]
+        idle_stop_minutes: Option<u32>,
     },
     /// Post-call analysis — summary, action items, follow-up draft
     Analyze {
@@ -367,7 +375,18 @@ async fn main() -> Result<()> {
             None => cmd_actions(all, json, &filter)?,
         },
         live @ (Some(Commands::Live { .. }) | None) => {
-            if let Some(Commands::Live { input: Some(url) }) = &live {
+            let (max_hours, idle_stop) = match &live {
+                Some(Commands::Live {
+                    max_hours,
+                    idle_stop_minutes,
+                    ..
+                }) => (*max_hours, *idle_stop_minutes),
+                _ => (None, None),
+            };
+            if let Some(Commands::Live {
+                input: Some(url), ..
+            }) = &live
+            {
                 // SAFETY: set once at startup, before any audio thread reads it.
                 unsafe { std::env::set_var(voxkit::system_audio::AUDIO_URL_ENV, url) };
                 // Parakeet is English-only; the glasses are usually someone speaking
@@ -431,7 +450,15 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            app::run(app::Mode::Live).await?;
+            app::run_with(app::Mode::Live, move |c| {
+                if let Some(h) = max_hours {
+                    c.max_hours = h.max(0.0);
+                }
+                if let Some(m) = idle_stop {
+                    c.idle_stop_minutes = m;
+                }
+            })
+            .await?;
         }
         Some(Commands::Analyze { file, json }) => {
             if json {

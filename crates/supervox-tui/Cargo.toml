@@ -38,6 +38,7 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v7"] }
 arboard = "3"
 hound = "3.5"
+libc = "0.2"
 dotenvy = "0.15.7"
 # Fuzzy matcher rust-code uses (SIMD Smith-Waterman), already in the tree via sgr-agent-tui
 neo_frizbee = "0.10"

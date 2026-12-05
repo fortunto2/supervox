@@ -1,5 +1,7 @@
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use supervox_agent::types::{Config, SttBackend};
 use tokio::sync::mpsc;
 use voxkit::mic::MicCapture;
@@ -84,6 +86,8 @@ pub struct AudioPipeline {
     mic_capture: Option<MicCapture>,
     system_capture: Option<SystemAudioCapture>,
     stop_tx: Option<mpsc::Sender<()>>,
+    /// Set to stop writing the audio file (low disk); STT and the transcript go on.
+    audio_off: Arc<AtomicBool>,
 }
 
 impl AudioPipeline {
@@ -93,12 +97,14 @@ impl AudioPipeline {
         event_tx: mpsc::UnboundedSender<AudioEvent>,
         config: &Config,
         calls_dir: PathBuf,
+        save_audio_off: bool,
     ) -> Result<(), String> {
         if self.mic_capture.is_some() {
             return Err("Already recording".into());
         }
 
         let stt_backend = create_stt_backend(config)?;
+        self.audio_off = Arc::new(AtomicBool::new(save_audio_off));
 
         // Start mic capture (raw — no VAD, STT handles voice detection)
         let (mic_rx, mic_capture) = MicCapture::start_raw_on(config.mic_device.as_deref())
@@ -141,6 +147,7 @@ impl AudioPipeline {
 
         let ducking_threshold = config.ducking_threshold;
         let agent_name = config.agent_name.clone();
+        let audio_off = self.audio_off.clone();
         tokio::spawn(async move {
             if let Err(e) = run_pipeline(
                 stt_backend,
@@ -152,6 +159,7 @@ impl AudioPipeline {
                 calls_dir,
                 ducking_threshold,
                 agent_name,
+                audio_off,
             )
             .await
             {
@@ -160,6 +168,11 @@ impl AudioPipeline {
         });
 
         Ok(())
+    }
+
+    /// Stop saving audio from now on (the recording so far is kept, the transcript continues).
+    pub fn stop_saving_audio(&self) {
+        self.audio_off.store(true, Ordering::Relaxed);
     }
 
     /// Stop recording.
@@ -328,6 +341,7 @@ async fn run_pipeline(
     calls_dir: PathBuf,
     ducking_threshold: f32,
     agent_name: String,
+    audio_off: Arc<AtomicBool>,
 ) -> Result<(), String> {
     // Connect mic STT
     let (stt_tx, mut stt_rx) = stt_backend
@@ -350,12 +364,13 @@ async fn run_pipeline(
     let mut sample_rate = 48000u32;
     let mut full_transcript = String::new();
 
-    // WAV writer — initialized lazily on first mic chunk (to get actual sample rate)
-    let mut wav_writer: Option<hound::WavWriter<BufWriter<std::fs::File>>> = None;
-    let mut wav_path: Option<PathBuf> = None;
+    // Recording file — opened lazily on the first mic chunk (to get the actual sample rate)
+    let mut rec: Option<Recorder> = None;
+    let mut rec_failed = false;
 
     // Ducking state — suppress mic STT when system audio is loud
     let mut is_ducked = false;
+    let mut saved_audio: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -370,32 +385,29 @@ async fn run_pipeline(
                         tracing::trace!("mic rms={level:.4} samples={}", chunk.len());
                         let _ = event_tx.send(AudioEvent::Level { source: AudioSource::Mic, level });
 
-                        // Initialize WAV writer on first chunk
-                        if wav_writer.is_none() {
-                            match create_wav_writer(&calls_dir, chunk.sample_rate) {
-                                Ok((writer, path)) => {
-                                    wav_path = Some(path);
-                                    wav_writer = Some(writer);
-                                }
+                        // The archive: compressed, and off for good once the disk is low
+                        if audio_off.load(Ordering::Relaxed) {
+                            if let Some(r) = rec.take() {
+                                saved_audio = r.finish();
+                            }
+                        } else if rec.is_none() && !rec_failed {
+                            match Recorder::create(&calls_dir, chunk.sample_rate) {
+                                Ok(r) => rec = Some(r),
                                 Err(e) => {
-                                    tracing::warn!("WAV recording unavailable: {e}");
+                                    rec_failed = true;
+                                    tracing::warn!("recording unavailable: {e}");
                                     let _ = event_tx.send(AudioEvent::Error(
-                                        format!("WAV recording failed: {e}"),
+                                        format!("Audio recording failed: {e}"),
                                     ));
                                 }
                             }
                         }
-
-                        // Write raw samples to WAV
-                        if let Some(ref mut writer) = wav_writer {
-                            for &sample in &chunk.samples {
-                                let i16_val = (sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                                if writer.write_sample(i16_val).is_err() {
-                                    tracing::warn!("WAV write error, stopping recording");
-                                    wav_writer = None;
-                                    break;
-                                }
-                            }
+                        if let Some(r) = rec.as_mut()
+                            && let Err(e) = r.write(&chunk.samples)
+                        {
+                            tracing::warn!("recording write error, stopping the file: {e}");
+                            saved_audio = rec.take().and_then(|r| r.finish());
+                            rec_failed = true;
                         }
 
                         // Resample to 24kHz i16 and send to STT (skip when ducked)
@@ -506,17 +518,10 @@ async fn run_pipeline(
         }
     }
 
-    // Finalize WAV file
-    let audio_path = if let Some(writer) = wav_writer {
-        match writer.finalize() {
-            Ok(()) => wav_path.map(|p| p.to_string_lossy().into_owned()),
-            Err(e) => {
-                tracing::warn!("WAV finalize error: {e}");
-                None
-            }
-        }
-    } else {
-        None
+    // Finalize the recording file
+    let audio_path = match rec.take() {
+        Some(r) => r.finish(),
+        None => saved_audio,
     };
 
     let duration_secs = total_samples as f64 / sample_rate as f64;
@@ -529,30 +534,68 @@ async fn run_pipeline(
     Ok(())
 }
 
-/// Create a WAV writer for incremental recording.
-/// Returns the writer and the file path. Uses a temp filename that will be
-/// renamed by save_recorded_call to match the call's final name.
-fn create_wav_writer(
-    calls_dir: &Path,
-    sample_rate: u32,
-) -> Result<(hound::WavWriter<BufWriter<std::fs::File>>, PathBuf), String> {
-    std::fs::create_dir_all(calls_dir).map_err(|e| format!("Create dir: {e}"))?;
+/// The call's audio file as it is being written: Opus in Ogg through ffmpeg (about 11 MB
+/// an hour), or raw WAV when ffmpeg has no Opus encoder. Named `recording-<UTC stamp>.<ext>`
+/// until `save_recorded_call` renames it to the call's own name.
+enum Recorder {
+    Opus(voxkit::audio_file::OpusWriter),
+    Wav(hound::WavWriter<BufWriter<std::fs::File>>, PathBuf),
+}
 
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let path = calls_dir.join(format!("recording-{timestamp}.wav"));
+impl Recorder {
+    fn create(calls_dir: &Path, sample_rate: u32) -> Result<Self, String> {
+        std::fs::create_dir_all(calls_dir).map_err(|e| format!("Create dir: {e}"))?;
+        let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        if voxkit::audio_file::opus_available() {
+            let path = calls_dir.join(format!(
+                "recording-{timestamp}.{}",
+                voxkit::audio_file::RECORDING_EXT
+            ));
+            return voxkit::audio_file::OpusWriter::create(&path, sample_rate)
+                .map(Recorder::Opus)
+                .map_err(|e| format!("Opus encoder: {e}"));
+        }
+        tracing::warn!("ffmpeg with libopus not found: recording raw WAV");
+        let path = calls_dir.join(format!("recording-{timestamp}.wav"));
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let file = std::fs::File::create(&path).map_err(|e| format!("Create WAV: {e}"))?;
+        let writer = hound::WavWriter::new(BufWriter::new(file), spec)
+            .map_err(|e| format!("WAV init: {e}"))?;
+        Ok(Recorder::Wav(writer, path))
+    }
 
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
+    fn write(&mut self, samples: &[f32]) -> Result<(), String> {
+        match self {
+            Recorder::Opus(w) => w.write(samples).map_err(|e| e.to_string()),
+            Recorder::Wav(w, _) => {
+                for &s in samples {
+                    w.write_sample((s * 32767.0).clamp(-32768.0, 32767.0) as i16)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+        }
+    }
 
-    let file = std::fs::File::create(&path).map_err(|e| format!("Create WAV: {e}"))?;
-    let writer =
-        hound::WavWriter::new(BufWriter::new(file), spec).map_err(|e| format!("WAV init: {e}"))?;
-
-    Ok((writer, path))
+    /// Close the file; the path when it is usable.
+    fn finish(self) -> Option<String> {
+        let path = match self {
+            Recorder::Opus(w) => w.finish(),
+            Recorder::Wav(w, p) => w.finalize().map(|()| p).map_err(std::io::Error::other),
+        };
+        match path {
+            Ok(p) => Some(p.to_string_lossy().into_owned()),
+            Err(e) => {
+                tracing::warn!("recording finalize error: {e}");
+                None
+            }
+        }
+    }
 }
 
 /// Save the recorded call to storage. If `temp_audio_path` is provided,
@@ -583,7 +626,8 @@ pub fn save_recorded_call(
         let temp = std::path::PathBuf::from(temp_path);
         if temp.exists() {
             let date = now.format("%Y%m%d");
-            let canonical = calls_dir.join(format!("{date}-{id}.wav"));
+            let ext = temp.extension().and_then(|e| e.to_str()).unwrap_or("wav");
+            let canonical = calls_dir.join(format!("{date}-{id}.{ext}"));
             match std::fs::rename(&temp, &canonical) {
                 Ok(()) => Some(canonical.to_string_lossy().into_owned()),
                 Err(e) => {

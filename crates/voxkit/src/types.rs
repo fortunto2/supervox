@@ -156,6 +156,19 @@ impl Transcript {
 pub fn read_wav_file(path: &std::path::Path) -> Result<AudioChunk, crate::stt::SttError> {
     use crate::stt::SttError;
 
+    // A compressed recording (Opus) is decoded on demand
+    if crate::audio_file::is_compressed(path) {
+        return crate::audio_file::decode_to_chunk(path)
+            .map_err(SttError::Other)
+            .and_then(|c| {
+                if c.samples.is_empty() {
+                    Err(SttError::Empty)
+                } else {
+                    Ok(c)
+                }
+            });
+    }
+
     let reader = hound::WavReader::open(path)
         .map_err(|e| SttError::Other(format!("Read WAV {}: {e}", path.display())))?;
 

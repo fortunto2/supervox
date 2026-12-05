@@ -67,6 +67,8 @@ pub struct App {
     pub summary_watch_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The "what are we listening to?" list shown when Live opens.
     pub source_picker: Option<crate::source_picker::SourcePicker>,
+    /// Time, silence and disk limits of the recording in progress.
+    pub watch: Option<crate::guard::Watch>,
 }
 
 impl App {
@@ -180,6 +182,7 @@ impl App {
             speaker_map: crate::live_log::SpeakerMap::default(),
             summary_watch_stop: None,
             source_picker: None,
+            watch: None,
             app_event_rx,
             app_event_tx,
         };
@@ -352,6 +355,11 @@ impl App {
                 embedding,
             } => {
                 if is_final {
+                    if !text.trim().is_empty()
+                        && let Some(w) = &mut self.watch
+                    {
+                        w.speech();
+                    }
                     if let (Some(emb), Some(session)) = (&embedding, self.live_log.session()) {
                         let raw = crate::audio::speaker_label(
                             &source,
@@ -486,12 +494,19 @@ impl App {
 
 /// Run the TUI application.
 pub async fn run(mode: Mode) -> Result<()> {
+    run_with(mode, |_| {}).await
+}
+
+/// Run with `tweak` applied to the loaded config (command-line flags beat `config.toml`).
+pub async fn run_with(mode: Mode, tweak: impl FnOnce(&mut Config)) -> Result<()> {
     setup_panic_hook();
     let mut terminal = init_terminal()?;
 
     let config_path = supervox_agent::storage::default_config_path();
     let config = supervox_agent::storage::load_config(&config_path)
         .map_err(|e| anyhow::anyhow!("Config error: {e}"))?;
+    let mut config = config;
+    tweak(&mut config);
 
     let mut app = App::new(mode, config);
     let pick_source = matches!(app.mode, Mode::Live)
@@ -592,6 +607,7 @@ pub async fn run(mode: Mode) -> Result<()> {
 
         if app.live_state.is_recording {
             app.live_log.heartbeat_if_due();
+            apply_guard(&mut app);
         }
 
         // Process app events (analysis, follow-up, agent)
@@ -887,17 +903,69 @@ fn handle_history_key(app: &mut App, key: crossterm::event::KeyEvent) {
     }
 }
 
+/// Act on the limits of the running recording: warn, stop saving audio, or stop gracefully
+/// (the same path as the user's stop: stream, summary and call json are saved).
+fn apply_guard(app: &mut App) {
+    use crate::guard::Verdict;
+    let Some(watch) = &mut app.watch else {
+        return;
+    };
+    for v in watch.tick(&supervox_agent::storage::data_dir()) {
+        match v {
+            Verdict::Warn(m) => {
+                app.live_log.warning(&m);
+                app.status_error = Some((m, std::time::Instant::now()));
+            }
+            Verdict::AudioOff(m) => {
+                app.audio.stop_saving_audio();
+                app.live_log.warning(&m);
+                app.status_error = Some((m, std::time::Instant::now()));
+            }
+            Verdict::Stop(m) => {
+                app.live_log.warning(&m);
+                stop_recording(app);
+                app.status = format!("Stopping: {m}");
+                return;
+            }
+        }
+    }
+}
+
 /// Start recording: audio pipeline + intelligence pipelines.
 fn start_recording(app: &mut App) {
     let tx = app.audio_event_tx.clone();
     let calls_dir = supervox_agent::storage::default_calls_dir();
-    match app.audio.start(tx, &app.config, calls_dir) {
+    // Before recording: below 5 GB free refuse, below 10 GB keep the transcript only.
+    let free = crate::guard::free_bytes(&supervox_agent::storage::data_dir());
+    if free.is_some_and(|f| f < crate::guard::STOP_BELOW) {
+        app.status_error = Some((
+            format!(
+                "Not recording: only {:.1} GB free (need 5 GB)",
+                free.unwrap_or(0) as f64 / crate::guard::GB as f64
+            ),
+            std::time::Instant::now(),
+        ));
+        return;
+    }
+    let audio_off = free.is_some_and(|f| f < crate::guard::AUDIO_OFF_BELOW);
+    match app.audio.start(tx, &app.config, calls_dir, audio_off) {
         Ok(()) => {
+            app.watch = Some(crate::guard::Watch::start(
+                crate::guard::Limits::from_config(
+                    app.config.max_hours,
+                    app.config.idle_stop_minutes,
+                ),
+            ));
+
             app.live_state.start_recording();
             app.live_log.start(
                 &app.live_state.stt_backend,
                 app.config.mic_device.as_deref(),
             );
+            if audio_off {
+                app.live_log
+                    .warning("low disk: audio is not saved, transcript only");
+            }
             app.status = format!("Recording... stream: {}", app.live_log.path().display());
 
             // Start translation pipeline (skip if translate = false)
@@ -946,6 +1014,7 @@ fn start_recording(app: &mut App) {
 
 /// Stop recording: audio pipeline + intelligence pipelines.
 fn stop_recording(app: &mut App) {
+    app.watch = None;
     app.audio.stop();
     // Drop intelligence pipeline senders to stop background tasks
     app.translate_tx = None;

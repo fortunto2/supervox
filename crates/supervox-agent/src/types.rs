@@ -288,6 +288,20 @@ pub struct Config {
     /// Start recording as soon as Live opens; `false` waits for Space/r.
     #[serde(default = "default_true")]
     pub auto_record: bool,
+    /// A live recording stops itself after this many hours (default 3). `0` = unlimited,
+    /// and only an explicit 0 (or `--max-hours 0`) removes the cap.
+    #[serde(default = "default_max_hours")]
+    pub max_hours: f32,
+    /// Stop after this many minutes without a transcript segment from anyone (default 30,
+    /// `0` = never). Heartbeats are not speech.
+    #[serde(default = "default_idle_stop_minutes")]
+    pub idle_stop_minutes: u32,
+}
+fn default_max_hours() -> f32 {
+    3.0
+}
+fn default_idle_stop_minutes() -> u32 {
+    30
 }
 fn default_vad_pause_ms() -> u32 {
     1200
@@ -418,6 +432,8 @@ impl Default for Config {
             summary: SummaryMode::default(),
             mic_device: None,
             auto_record: default_true(),
+            max_hours: default_max_hours(),
+            idle_stop_minutes: default_idle_stop_minutes(),
         }
     }
 }

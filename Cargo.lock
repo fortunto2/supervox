@@ -5703,6 +5703,7 @@ dependencies = [
  "crossterm 0.27.0",
  "dotenvy",
  "hound",
+ "libc",
  "neo_frizbee",
  "ratatui",
  "serde",

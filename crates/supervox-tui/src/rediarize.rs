@@ -100,9 +100,11 @@ pub fn relabel_stream(
 /// `recording-<UTC stamp>.wav` in `calls_dir` started closest to the session's own start
 /// (within a minute; session folders are named in local time, recordings in UTC).
 pub fn find_recording(session: &Path, calls_dir: &Path) -> Option<PathBuf> {
-    let linked = session.join(crate::live_log::RECORDING);
-    if linked.exists() {
-        return Some(linked);
+    for name in [crate::live_log::RECORDING_OPUS, crate::live_log::RECORDING] {
+        let linked = session.join(name);
+        if linked.exists() {
+            return Some(linked);
+        }
     }
     let name = session.file_name()?.to_str()?;
     let start = chrono::NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d-%H%M%S").ok()?;
@@ -121,7 +123,7 @@ pub fn find_recording(session: &Path, calls_dir: &Path) -> Option<PathBuf> {
                 .to_string();
             let t = chrono::NaiveDateTime::parse_from_str(&stem, "%Y%m%d-%H%M%S").ok()?;
             let gap = (t.and_utc() - start).num_seconds().abs();
-            (p.extension()? == "wav" && gap <= 60).then_some((gap, p))
+            (matches!(p.extension()?.to_str()?, "wav" | "opus") && gap <= 60).then_some((gap, p))
         })
         .min_by_key(|(gap, _)| *gap)
         .map(|(_, p)| p)
@@ -157,6 +159,19 @@ pub fn diarize_with_sidecar(bin: &Path, wav: &Path, scratch: &Path) -> Result<Ve
 /// Re-label `session` from `wav`. Writes `stream.jsonl.orig` once, rewrites `stream.jsonl`
 /// in place (a hard link kept next to the call sees it), writes `diarization.json`.
 pub fn run(session: &Path, wav: &Path, bin: &Path, agent_name: &str) -> Result<(Stats, usize)> {
+    // The sidecar and the range reader take WAV: a compressed recording is decoded to a
+    // scratch WAV for the run and removed after.
+    if voxkit::audio_file::is_compressed(wav) {
+        let scratch = session.join("rediarize-scratch.wav");
+        voxkit::audio_file::decode_to_wav(wav, &scratch).map_err(|e| anyhow::anyhow!(e))?;
+        let res = run_wav(session, &scratch, bin, agent_name);
+        let _ = std::fs::remove_file(&scratch);
+        return res;
+    }
+    run_wav(session, wav, bin, agent_name)
+}
+
+fn run_wav(session: &Path, wav: &Path, bin: &Path, agent_name: &str) -> Result<(Stats, usize)> {
     let turns = diarize_with_sidecar(bin, wav, session)?;
     if turns.is_empty() {
         bail!("the diarizer found no speech");
