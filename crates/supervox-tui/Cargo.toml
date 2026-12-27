@@ -1,6 +1,6 @@
 [package]
 name = "supervox-tui"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 description = "SuperVox TUI — live call assistant, post-call analysis, agent chat"
 license = "MIT"
@@ -20,10 +20,10 @@ name = "supervox"
 path = "src/main.rs"
 
 [dependencies]
-supervox-agent = { version = "0.7.2", path = "../supervox-agent" }
+supervox-agent = { version = "0.8.0", path = "../supervox-agent" }
 sgr-agent = { version = "0.7.12", path = "../../../../shared/rust-code/crates/sgr-agent", features = ["agent", "session"] }
 sgr-agent-tui = { version = "0.4.8", path = "../../../../shared/rust-code/crates/sgr-agent-tui" }
-voxkit = { version = "0.7.2", path = "../voxkit", features = ["openai", "mic", "wav", "realtime", "macos-system-audio"] }
+voxkit = { version = "0.8.0", path = "../voxkit", features = ["openai", "mic", "wav", "realtime", "macos-system-audio"] }
 toml = "0.8"
 ratatui = { version = "0.29.0", features = ["unstable-rendered-line-info"] }
 crossterm = "0.27"

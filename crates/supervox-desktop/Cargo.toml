@@ -1,6 +1,6 @@
 [package]
 name = "supervox-desktop"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 description = "SuperVox Desktop — voice-powered productivity app with native audio"
 license = "MIT"

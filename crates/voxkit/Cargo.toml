@@ -1,6 +1,6 @@
 [package]
 name = "voxkit"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 description = "Voice pipeline toolkit — STT, VAD, TTS abstractions for Rust voice apps"
 license = "MIT"
@@ -41,14 +41,14 @@ base64 = { version = "0.22", optional = true }
 tokio-tungstenite = { version = "0.28", features = ["native-tls"], optional = true }
 futures-util = { version = "0.3", optional = true }
 http = { version = "1", optional = true }
-ort = { version = "2.0.0-rc.12", optional = true, features = ["ndarray"] }
+ort = { version = "=2.0.0-rc.12", optional = true, features = ["ndarray"] }
 knf-rs = { version = "0.3.2", optional = true }
 ndarray = { version = "0.16", optional = true }
 rodio = { version = "0.20", optional = true, default-features = false, features = ["mp3"] }
 cpal = { version = "0.15", optional = true }
 hound = { version = "3.5", optional = true }
 whisper-rs = { version = "0.16", optional = true, features = ["metal"] }
-parakeet-rs = { version = "0.3", optional = true }
+parakeet-rs = { version = "=0.3.4", optional = true }
 realfft = { version = "3.5", optional = true }
 
 [dev-dependencies]
